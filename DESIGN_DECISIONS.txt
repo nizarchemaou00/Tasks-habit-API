@@ -1,0 +1,343 @@
+Design Decisions
+================
+
+Writing this mostly for my own reference and to be able to talk about
+the project coherently in interviews. Goes through the main choices
+I made, what I considered, and what I'd do differently at scale.
+
+
+Framework choice -- FastAPI over Flask
+--------------------------------------
+
+I almost went with Flask out of habit, but the project spec requires
+Swagger documentation at /docs, and with Flask that means pulling in
+flask-restx or flasgger and wiring it up manually. FastAPI generates
+the OpenAPI spec from the route signatures themselves, so I get
+Swagger UI and ReDoc for free without any extra config. That alone
+was enough to tip the decision.
+
+The other thing that sold me is Pydantic integration. In Flask I'd
+need marshmallow or webargs for input validation, and even then you
+end up writing a bunch of glue code. With FastAPI, if a request body
+doesn't match the schema, it gets rejected before my code even runs.
+Less defensive code in the handlers, fewer places for bugs.
+
+I also looked at Django REST Framework briefly, but it felt heavy for
+what this is. DRF comes with its own ORM, admin panel, migration
+system -- a lot of machinery that doesn't help when you're building a
+focused API with SQLite.
+
+One thing worth noting: I wrote everything synchronous even though
+FastAPI supports async. With SQLite there's no real concurrency gain
+from async, and it would've meant using async sessions, an async test
+client, a bunch of await keywords everywhere. Not worth the complexity
+for a single-user tool.
+
+
+Why SQLAlchemy 2.0 specifically
+-------------------------------
+
+SQLAlchemy was the obvious ORM choice (it's what most Python web
+projects use), but I specifically went with the 2.0 API style rather
+than the older 1.x patterns. The difference is how you define models.
+
+Old style:
+    name = Column(String(50))
+
+New style:
+    name: Mapped[str] = mapped_column(String(50))
+
+The new style propagates type information. My editor knows that
+user.name is a string, not some ambiguous Column object. Type
+checkers actually work. The old style still functions but it's
+basically in maintenance mode at this point.
+
+I also used DeclarativeBase instead of declarative_base(). Same idea,
+just the modern version that plays nicely with type checking.
+
+Could have used something lighter like peewee or even raw SQL, but
+SQLAlchemy is what you'll see in real codebases, and the patterns
+carry over directly.
+
+
+SQLite
+------
+
+Went with SQLite because the spec allows it and it keeps the setup
+dead simple. Clone the repo, install deps, run the server -- no
+Postgres to configure, no Docker required just to get started.
+
+For a personal task tracker this is fine. SQLite handles reads well,
+and a single user isn't going to hit write contention issues.
+
+The nice part is that because everything goes through SQLAlchemy,
+switching to Postgres later is literally changing one environment
+variable (DATABASE_URL). The models and queries don't care.
+
+There's one SQLite-specific quirk in the code: I set
+check_same_thread=False in the connection args. SQLite normally
+refuses to let multiple threads share a connection, but FastAPI
+dispatches requests to a thread pool. The flag is safe here because
+SQLAlchemy manages the sessions properly anyway.
+
+
+How I organized the code
+------------------------
+
+    app/
+        models/     -- database tables (SQLAlchemy)
+        schemas/    -- request/response shapes (Pydantic)
+        routes/     -- endpoint handlers, grouped by resource
+        auth/       -- password hashing, JWT logic, auth dependency
+        config.py   -- env var loading
+        database.py -- engine, session factory
+        main.py     -- wires everything together
+
+The models vs schemas split is the one thing I'd insist on. They look
+similar at first glance but they serve different purposes. The User
+model has a hashed_password column. Obviously that can't appear in API
+responses. The UserResponse schema just doesn't include it. If I
+shoved both into the same file or the same class, I'd be coupling the
+database layout to the API contract, which means touching the database
+schema forces a change to the API surface or vice versa.
+
+Routes are grouped by resource (auth.py, tasks.py, habits.py) rather
+than by method. When I want to understand everything about how tasks
+work, it's all in one place.
+
+
+Authentication
+--------------
+
+The flow is straightforward:
+1. Register with username, email, password
+2. Password gets bcrypt-hashed before storage
+3. Login gives back a JWT
+4. That JWT goes in the Authorization header for everything else
+5. A FastAPI dependency (get_current_user) decodes it on each request,
+   pulls the user from the DB, and passes it to the handler
+
+I used bcrypt directly rather than through passlib. Most FastAPI
+tutorials tell you to use passlib, and I started there, but it blew
+up at runtime. passlib hasn't been maintained in a while and it
+broke with bcrypt >= 4.1 (the newer bcrypt changed some internal
+detection API that passlib relies on). Rather than pinning an old
+bcrypt version and hoping for the best, I just imported bcrypt and
+called hashpw/checkpw myself. Three lines of code, no wrapper library
+that might break again next update.
+
+bcrypt over argon2: argon2 is the newer recommendation and won the
+Password Hashing Competition, but bcrypt has been around for 25+
+years and nothing has meaningfully broken it. Every language has a
+bcrypt implementation. For this project there's no practical
+difference.
+
+JWT over sessions: REST APIs should be stateless. The token carries
+the user identity, so the server doesn't need a session store. This
+also means the API works identically from curl, Postman, a React
+frontend, or a mobile app. Plus FastAPI's OAuth2PasswordBearer hooks
+into Swagger's authorize button, so you can test protected endpoints
+directly from the /docs page.
+
+The JWT payload is minimal -- just the user ID ("sub" claim) and an
+expiration. JWTs are base64-encoded, not encrypted, so anything in
+the payload is readable by the client. Don't put sensitive stuff in
+there.
+
+One bug I hit: the JWT spec says "sub" must be a string, but I was
+passing user.id (an integer). Encoding worked fine. Decoding blew up
+with a JWTClaimsError. Took me a bit to figure out. Fix was simple:
+str(user.id) on encode, int(sub) on decode.
+
+
+Data modeling
+-------------
+
+Task statuses and priorities are Python enums mapped to the database.
+I could have used plain strings, but enums prevent garbage values.
+Nobody can set status to "kinda done" -- it's todo, in_progress, or
+done. Filtering becomes reliable because you're comparing against a
+known set of values.
+
+Categories are just nullable strings. I thought about making a
+Category table with a foreign key, but that would mean building a
+whole CRUD for categories before you can even create a task. For a
+personal tool, free-text categories are more flexible and there's
+nobody to enforce a naming convention against anyway.
+
+completed_at on tasks is a nullable datetime. Gets set automatically
+when you mark a task done, gets cleared if you reopen it. Separately
+tracking when something was completed (not just that it was completed)
+is useful if you ever want to build reporting on top of this.
+
+due_date is a Date, not DateTime. Tasks are due on a day, not at
+14:37. Simpler for the client, fewer timezone headaches.
+
+For habits, the actual tracking lives in a separate HabitLog table.
+Each row is one day's completion. I considered storing completions as
+a JSON array on the Habit row itself, but that makes queries like
+"all completions between date X and date Y" into a parsing problem
+instead of a WHERE clause. Separate table, normal SQL. The slight
+overhead of a JOIN is irrelevant at this scale.
+
+Streak calculation happens in Python: sort the unique completion dates
+descending, walk backward counting consecutive days. If the latest
+entry is older than yesterday, streak is 0. I could have done this in
+SQL with window functions but the Python version is easier to read and
+test, and there's at most ~365 rows per year per habit.
+
+
+Filtering and pagination
+------------------------
+
+Filters are query parameters on the list endpoints. Each one
+conditionally tightens the SQLAlchemy query -- start with "all tasks
+for this user" and keep appending .filter() for each parameter the
+client sent. Standard builder pattern.
+
+Query params over request body because GET-with-body is weird. It's
+technically allowed by HTTP but lots of tools don't support it well,
+caches ignore it, and it surprises people. Query params are the normal
+REST convention for this.
+
+Pagination is offset-based (page + per_page). I'm aware cursor-based
+pagination is better at scale because OFFSET 50000 is slow, but this
+is a personal tracker. Nobody is going to page through 50,000 tasks.
+Offset pagination is straightforward, the response gives you total
+count and page count, and any frontend can build pagination controls
+from that.
+
+per_page caps at 100 (enforced by Pydantic's le=100). Mostly a
+sanity check to prevent someone from requesting page_size=999999.
+
+
+Data isolation and the 404 pattern
+-----------------------------------
+
+Every database query filters by owner_id. User A literally cannot
+retrieve User B's tasks because the query won't find them.
+
+I return 404 (not 403) when a user tries to access a resource that
+belongs to someone else. This is intentional. If I returned 403, the
+client would know the resource exists, just that they can't see it.
+That's information leakage -- an attacker could enumerate valid task
+IDs. With 404, there's no way to tell "doesn't exist" from "exists
+but isn't yours."
+
+
+Testing
+-------
+
+60 tests, all via pytest with FastAPI's TestClient.
+
+The tricky part was database isolation. I needed each test to start
+with a clean database, and I needed the test's HTTP requests to hit
+the same database the fixtures populated. Here's what I ended up with:
+
+- In-memory SQLite with StaticPool. StaticPool forces all connections
+  to share the same underlying database. Without it, in-memory SQLite
+  gives each connection its own empty database, which is useless.
+
+- An autouse fixture that creates tables before each test and drops
+  them after.
+
+- A db_session fixture that creates a single SQLAlchemy session per
+  test. The client fixture overrides FastAPI's get_db dependency to
+  return this same session. This means the register call, the login
+  call, and the authenticated request that follows all operate on
+  the same data.
+
+I didn't mock the database. Tests run against real SQLite. It's slower
+than mocking (the suite takes about 26 seconds because of all the
+bcrypt hashing), but it catches actual problems: constraint
+violations, cascade deletes, query behavior. Mocking the DB layer
+means you're testing whether your mocks are correct, not whether your
+app works.
+
+Fixture hierarchy: user_data -> registered_user -> auth_headers.
+A test that needs to make authenticated requests just declares
+auth_headers as a parameter and pytest handles the chain. There's
+a separate second_auth_headers fixture for tests that verify
+cross-user isolation.
+
+Coverage includes: happy paths, validation errors (empty title,
+bad email), auth failures (no token, garbage token), cross-user
+isolation (User B can't see User A's tasks), business logic
+(completing sets completed_at, reopening clears it, streak
+math with consecutive days and gaps), all the filter parameters,
+and pagination math.
+
+
+HTTP status codes
+-----------------
+
+201 for creation, 200 for retrieval/update, 204 for delete (no body),
+400 for domain errors (duplicate username), 401 for auth failures,
+404 for missing or unauthorized resources, 422 for validation errors.
+
+FastAPI handles 422 on its own when Pydantic rejects input. The error
+response includes the field name and what went wrong, which makes
+debugging straightforward on the client side.
+
+
+Configuration
+-------------
+
+Using pydantic-settings to load env vars. Main benefit is type
+validation at startup -- if someone sets ACCESS_TOKEN_EXPIRE_MINUTES
+to "thirty" instead of 30, the app fails immediately with a clear
+error rather than blowing up later when it tries to do arithmetic
+with a string.
+
+Defaults are set so the app runs without a .env file in development.
+The SECRET_KEY default is not secure (obviously), it's there so you
+don't need any config just to start the server and poke around.
+
+
+Docker
+------
+
+python:3.12-slim as the base. The full image is ~900MB, slim is
+~150MB. Slim drops build tools and headers, but there's nothing to
+compile here -- it's all pure Python.
+
+No multi-stage build because there's no build step. Multi-stage is for
+when you need gcc or cargo during installation but not at runtime.
+Here, pip install runs fine on slim.
+
+docker-compose.yml mounts a named volume so the SQLite database
+persists across container restarts. Without it the DB file lives
+inside the container and vanishes when you docker compose down.
+
+
+What I'd change for production
+-------------------------------
+
+This is a portfolio project. If I were deploying it for real users:
+
+PostgreSQL instead of SQLite. Can't do concurrent writes properly
+with SQLite. The swap is one env var plus psycopg2 in requirements.
+
+Alembic for migrations. Right now I use create_all() on startup,
+which can't handle schema changes on an existing database. Alembic
+would track each change as a versioned migration script.
+
+Refresh tokens. Currently the JWT expires after 30 minutes and
+you have to log in again. A refresh token flow would fix that.
+
+Rate limiting on the login endpoint to block brute-force attempts.
+Either slowapi or handle it at the reverse proxy level.
+
+Structured logging. Right now it's just uvicorn's default output.
+A real deployment needs JSON logs with request IDs for tracing.
+
+CORS headers if a browser-based frontend consumes the API. FastAPI's
+CORSMiddleware handles this but I didn't add it since there's no
+frontend yet.
+
+HTTPS. The JWT travels in the Authorization header in plaintext. In
+production, nginx or Traefik would sit in front and handle TLS.
+
+None of these are missing because I didn't know about them. They're
+scope decisions. Adding all of them would triple the codebase and
+most of it would be config rather than interesting code.
